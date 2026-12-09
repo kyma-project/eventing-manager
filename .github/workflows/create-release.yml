@@ -8,6 +8,11 @@ permissions:
 
 on:
   workflow_dispatch:
+
+concurrency:
+  group: create-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   generate-version:
     name: Verify release
@@ -30,7 +35,8 @@ jobs:
 
   create-draft:
     name: Create draft release
-    needs: [generate-version]
+    # do not tag or create a draft release unless unit tests passed
+    needs: [generate-version, unit-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -54,6 +60,17 @@ jobs:
           ref: ${{ github.ref_name }}
           token: ${{ steps.app-token.outputs.token }} # creating git tag using app token because GITHUB_TOKEN would not trigger build workflow (https://docs.github.com/en/actions/using-workflows/triggering-a-workflow#triggering-a-workflow-from-a-workflow).
 
+      - name: Verify branch did not move since the workflow started
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          # unit tests and e2e run on github.sha; the tag must point to the same commit
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [[ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]]; then
+            echo "::error::Branch ${GITHUB_REF_NAME} moved from ${EXPECTED_SHA} to ${ACTUAL_SHA} during the release; re-run the workflow"
+            exit 1
+          fi
+
       - name: Create changelog
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -67,14 +84,6 @@ jobs:
           RELEASE_ID=$(./hack/ci/create_draft_release.sh $VERSION)
           echo "release_id=$RELEASE_ID" >> $GITHUB_OUTPUT
 
-      - name: Add lightweight tag to trigger release build job
-        env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }} # creating git tag using app token because GITHUB_TOKEN would not trigger build workflow (https://docs.github.com/en/actions/using-workflows/triggering-a-workflow#triggering-a-workflow-from-a-workflow).
-        run: |
-          # The build job will be triggered by pushing a new tag (format: x.y.z) to the repo.
-          git tag $VERSION
-          git push origin $VERSION
-
       - name: Create and upload eventing-manager.yaml and eventing-default-cr.yaml
         env:
           PULL_BASE_REF: ${{ needs.generate-version.outputs.VERSION }}
@@ -85,9 +94,18 @@ jobs:
         run: |
           ./hack/ci/render_and_upload_manifests.sh
 
+      # pushing the tag is the last step: it triggers the image build, so do it only once the draft release is complete
+      - name: Add lightweight tag to trigger release build job
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }} # creating git tag using app token because GITHUB_TOKEN would not trigger build workflow (https://docs.github.com/en/actions/using-workflows/triggering-a-workflow#triggering-a-workflow-from-a-workflow).
+        run: |
+          # The build job will be triggered by pushing a new tag (format: x.y.z) to the repo.
+          git tag $VERSION
+          git push origin $VERSION
+
   wait-until-build-succeeds:
     needs: [generate-version, create-draft]
-    uses: "kyma-project/eventing-tools/.github/workflows/wait-build-reusable.yml@main"
+    uses: "kyma-project/eventing-tools/.github/workflows/wait-build-reusable.yml@1d12d24210a379f4d3362f42b81d6d5bba4b5a04" # main
     with:
       repository: ${{ github.repository_owner }}/eventing-manager
       git_ref: ${{ needs.generate-version.outputs.VERSION }}
@@ -199,22 +217,22 @@ jobs:
           kubectl get po --all-namespaces
 
   upload-release-report:
-    needs: [generate-version, unit-tests, e2e]
-    if: ${{ !cancelled() }}
+    # runs only if the version was generated, unit tests passed, the image was built and e2e passed
+    needs: [generate-version, unit-tests, wait-until-build-succeeds, e2e]
     permissions:
       contents: read
-    uses: kyma-project/compliancy/.github/workflows/notify-release-report.yml@main
+    uses: kyma-project/compliancy/.github/workflows/notify-release-report.yml@9004358f37681a4fd7f5bf629fa1a1897ac28bda # main
     secrets: inherit
     with:
       release_version: ${{ needs.generate-version.outputs.VERSION }}
 
   notify-sbom:
-    needs: [generate-version, upload-release-report]
-    if: always() && !cancelled() && needs.upload-release-report.result == 'success'
+    # runs only if the image exists (build succeeded) and the release report was uploaded
+    needs: [generate-version, wait-until-build-succeeds, upload-release-report]
     permissions:
       id-token: write
       contents: read
-    uses: "kyma-project/compliancy/.github/workflows/notify-component-sbom.yml@main"
+    uses: "kyma-project/compliancy/.github/workflows/notify-component-sbom.yml@9004358f37681a4fd7f5bf629fa1a1897ac28bda" # main
     secrets: inherit
     with:
       component: kyma-project.io/module/eventing
