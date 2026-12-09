@@ -1,8 +1,18 @@
 name: "Create release"
 
-permissions: write-all
+permissions:
+  contents: write # required for creating releases and pushing tags
+  id-token: write # required for notify-sbom (OIDC)
+  actions: read   # required for reusable workflows (release report uploader)
+  checks: read    # required for wait-until-build-succeeds (reads check runs)
+
 on:
   workflow_dispatch:
+
+concurrency:
+  group: create-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   generate-version:
     name: Verify release
@@ -12,7 +22,7 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -25,7 +35,8 @@ jobs:
 
   create-draft:
     name: Create draft release
-    needs: [generate-version]
+    # do not tag or create a draft release unless unit tests passed
+    needs: [generate-version, unit-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -37,17 +48,28 @@ jobs:
     steps:
       - name: Generate GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.EPP_RELEASE_APP_ID }}
           private-key: ${{ secrets.EPP_RELEASE_APP_PRIVATE_KEY }}
 
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ github.ref_name }}
           token: ${{ steps.app-token.outputs.token }} # creating git tag using app token because GITHUB_TOKEN would not trigger build workflow (https://docs.github.com/en/actions/using-workflows/triggering-a-workflow#triggering-a-workflow-from-a-workflow).
+
+      - name: Verify branch did not move since the workflow started
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          # unit tests and e2e run on github.sha; the tag must point to the same commit
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [[ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]]; then
+            echo "::error::Branch ${GITHUB_REF_NAME} moved from ${EXPECTED_SHA} to ${ACTUAL_SHA} during the release; re-run the workflow"
+            exit 1
+          fi
 
       - name: Create changelog
         env:
@@ -62,14 +84,6 @@ jobs:
           RELEASE_ID=$(./hack/ci/create_draft_release.sh $VERSION)
           echo "release_id=$RELEASE_ID" >> $GITHUB_OUTPUT
 
-      - name: Add lightweight tag to trigger release build job
-        env:
-          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }} # creating git tag using app token because GITHUB_TOKEN would not trigger build workflow (https://docs.github.com/en/actions/using-workflows/triggering-a-workflow#triggering-a-workflow-from-a-workflow).
-        run: |
-          # The build job will be triggered by pushing a new tag (format: x.y.z) to the repo.
-          git tag $VERSION
-          git push origin $VERSION
-
       - name: Create and upload eventing-manager.yaml and eventing-default-cr.yaml
         env:
           PULL_BASE_REF: ${{ needs.generate-version.outputs.VERSION }}
@@ -80,20 +94,145 @@ jobs:
         run: |
           ./hack/ci/render_and_upload_manifests.sh
 
+      # pushing the tag is the last step: it triggers the image build, so do it only once the draft release is complete
+      - name: Add lightweight tag to trigger release build job
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }} # creating git tag using app token because GITHUB_TOKEN would not trigger build workflow (https://docs.github.com/en/actions/using-workflows/triggering-a-workflow#triggering-a-workflow-from-a-workflow).
+        run: |
+          # The build job will be triggered by pushing a new tag (format: x.y.z) to the repo.
+          git tag $VERSION
+          git push origin $VERSION
+
   wait-until-build-succeeds:
     needs: [generate-version, create-draft]
-    uses: "kyma-project/eventing-tools/.github/workflows/wait-build-reusable.yml@main"
+    uses: "kyma-project/eventing-tools/.github/workflows/wait-build-reusable.yml@1d12d24210a379f4d3362f42b81d6d5bba4b5a04" # main
     with:
       repository: ${{ github.repository_owner }}/eventing-manager
       git_ref: ${{ needs.generate-version.outputs.VERSION }}
       git_check_run_name: "build-${{ needs.generate-version.outputs.VERSION }} / Build image"
 
-  notify-sbom:
+  unit-tests:
+    name: Unit tests
+    needs: [generate-version]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go via go.mod
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "./go.mod"
+          check-latest: true
+          cache-dependency-path: "./go.sum"
+
+      - run: go version
+
+      - name: Sync Go dependencies
+        run: go mod vendor
+
+      - name: Run unit tests
+        run: make test
+
+  e2e:
+    name: e2e
     needs: [generate-version, wait-until-build-succeeds]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      MANAGER_IMAGE: europe-docker.pkg.dev/kyma-project/prod/eventing-manager:${{ needs.generate-version.outputs.VERSION }}
+      KYMA_STABILITY: "unstable"
+      KYMA: "./hack/kyma"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go via go.mod
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "./go.mod"
+          check-latest: true
+          cache-dependency-path: "./go.sum"
+
+      - run: go version
+
+      - name: Install k3d tools
+        run: |
+          make -C hack/ci/ install-k3d-tools
+
+      - name: Install Kyma CLI & setup k3d cluster using kyma CLI
+        run: |
+          make kyma
+          make -C hack/ci/ create-k3d
+          kubectl version
+          kubectl cluster-info
+
+      - name: Install eventing-manager
+        run: |
+          make install IMG=$MANAGER_IMAGE
+
+      - name: Deploy the controller to the cluster
+        run: |
+          kubectl create ns kyma-system || true
+          make deploy IMG=$MANAGER_IMAGE
+
+      - name: Setup NATS
+        run: |
+          make -C hack/ci/ install-nats-module
+
+      - name: Setup and test the eventing-manager
+        run: |
+          make e2e-setup
+
+      - name: Setup eventing
+        run: |
+          make e2e-eventing-setup
+
+      - name: Test eventing
+        run: |
+          make e2e-eventing
+
+      - name: Test eventing cleanup
+        run: |
+          make e2e-cleanup
+
+      # the following steps only run on failure to help finding the cause of the failure
+
+      - name: On error get NATS CR
+        if: failure()
+        run: |
+          kubectl get nats -n kyma-system -o yaml
+
+      - name: On error get eventing CR
+        if: failure()
+        run: |
+          kubectl get eventing -n kyma-system -o yaml
+
+      - name: On error list pods
+        if: failure()
+        run: |
+          kubectl get po --all-namespaces
+
+  upload-release-report:
+    # runs only if the version was generated, unit tests passed, the image was built and e2e passed
+    needs: [generate-version, unit-tests, wait-until-build-succeeds, e2e]
+    permissions:
+      contents: read
+    uses: kyma-project/compliancy/.github/workflows/notify-release-report.yml@9004358f37681a4fd7f5bf629fa1a1897ac28bda # main
+    secrets: inherit
+    with:
+      release_version: ${{ needs.generate-version.outputs.VERSION }}
+
+  notify-sbom:
+    # runs only if the image exists (build succeeded) and the release report was uploaded
+    needs: [generate-version, wait-until-build-succeeds, upload-release-report]
     permissions:
       id-token: write
       contents: read
-    uses: "kyma-project/compliancy/.github/workflows/notify-component-sbom.yml@main"
+    uses: "kyma-project/compliancy/.github/workflows/notify-component-sbom.yml@9004358f37681a4fd7f5bf629fa1a1897ac28bda" # main
     secrets: inherit
     with:
       component: kyma-project.io/module/eventing

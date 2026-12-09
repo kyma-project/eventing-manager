@@ -34,4 +34,10 @@ CURL_RESPONSE=$(curl -L \
   ${GITHUB_URL}/releases \
   -d "$JSON_PAYLOAD")
 
-echo "$(echo $CURL_RESPONSE | jq -r ".id")"
+RELEASE_ID=$(jq -r '.id // empty' <<<"${CURL_RESPONSE}" || true)
+if [[ ! "${RELEASE_ID}" =~ ^[0-9]+$ ]]; then
+  echo "Failed to create draft release ${RELEASE_TAG}: ${CURL_RESPONSE}" >&2
+  exit 1
+fi
+
+echo "${RELEASE_ID}"
