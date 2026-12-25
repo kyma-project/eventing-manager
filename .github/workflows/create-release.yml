@@ -2,7 +2,6 @@ name: "Create release"
 
 permissions:
   contents: write # required for creating releases and pushing tags
-  id-token: write # required for notify-sbom (OIDC)
   actions: read   # required for reusable workflows (release report uploader)
   checks: read    # required for wait-until-build-succeeds (reads check runs)
 
@@ -225,16 +224,3 @@ jobs:
     secrets: inherit
     with:
       release_version: ${{ needs.generate-version.outputs.VERSION }}
-
-  notify-sbom:
-    # runs only if the image exists (build succeeded) and the release report was uploaded
-    needs: [generate-version, wait-until-build-succeeds, upload-release-report]
-    permissions:
-      id-token: write
-      contents: read
-    uses: "kyma-project/compliancy/.github/workflows/notify-component-sbom.yml@9004358f37681a4fd7f5bf629fa1a1897ac28bda" # main
-    secrets: inherit
-    with:
-      component: kyma-project.io/module/eventing
-      version: ${{ needs.generate-version.outputs.VERSION }}
-
